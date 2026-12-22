@@ -63,7 +63,11 @@ So the decode pipeline is NEIF 2.0 decode -> SLANG restore -> NEIF 2.0 inverse
 preprocessing (split, phda9 inverse, census inverse, comment inverse, article
 sort inverse, cmtidx inverse, census_file) -> `enwik9_uncompressed`.
 
-## Projected size: ~90 MB total
+**The goal of the slang transform is to reduce the expensive tail and replace them with the most semantically similar common word to improve prediction. SLANG transform is compatible with all versions of CMIX and requires retraining of any and all offline models like transformer. The restore information of SLANG transform is relatively cheap compared to its gains and requires storing of only the mapping to the original word at every position with the repword. The group table is derived using a small membership stream which looks at the one occurance of said repword(99% non dictionary words) and gives a mapping of them to a group and identity(stream for restoring the original text) should use this mapping and give the local id within the group table for each member. The best version so far of said version has been 350kb(membership) and 270kb(identity), contributing only 0.5mb of restore information compared to its savings.**
+
+SLANG does this by replacing the least common words with less than 5000 occurrences in enwik9 which mostly fail to gain a dictionary position and is often the issue due to Zipf's law and the long tail. SLANG takes words with occurrences more than 1 and less than 5000 and does the transform to them. The current transform works with the only issue being retraining for the transformer, as I do not posess the resources to retrain the transformer.
+
+## Projected size: ~90 MB total(without retraining - using correct compression of the workaround and speed improvements)
 
 The current `archive9` is 119,066,840 B:
 
