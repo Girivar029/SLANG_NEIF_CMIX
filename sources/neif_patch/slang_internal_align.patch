@@ -1,0 +1,123 @@
+--- /home/girivar029/Downloads/SLANG_ISOLATED_2026-11-24/source/neif_patch/runner_original_neif2.cpp	2026-11-12 16:46:33.144094573 +0530
++++ /home/girivar029/Downloads/SLANG_ISOLATED_2026-11-24/source/neif_patch/runner.cpp	2026-11-24 15:44:50.568836114 +0530
+@@ -37,6 +37,7 @@
+ #include "mixer_weights.h"
+ #include "vocab_frozen.h"
+ #include "run_mode.h"
++#include "slang_align.h"
+ 
+ static_assert(54857 <= 65360,
+     "exceeds the capacity of the code plan "
+@@ -1504,6 +1505,10 @@
+     FILE* dictionary, unsigned long long* input_bytes,
+     unsigned long long* output_bytes,
+     const char* post_wrt_side_path = nullptr) {
++  // In internal-align mode the known lane is produced from the final stream by
++  // the aligner below; do not let the legacy builder overwrite it here.
++  if (getenv("NEF_SLANG_INTERNAL_ALIGN") && !getenv("NEF_ALIGNED_MASK"))
++    unsetenv("NEF_KNOWN_BYTES");
+   FILE* data_in = fopen(input_path.c_str(), "rb");
+   if (!data_in) return false;
+   FILE* temp_out = fopen(temp_path.c_str(), "wb");
+@@ -1624,6 +1629,34 @@
+     if (rename("rr_T.bin", temp_path.c_str()) != 0) return false;
+   }
+ 
++  // Internal aligned-mask derivation: the transform already produced
++  // slang_encT.bin / slang_emask.bin / slang_memrep.bin; align them onto the
++  // final pre-arithmetic stream (temp_path) exactly as the reference align2.
++  if (getenv("NEF_SLANG_INTERNAL_ALIGN") && !getenv("SLANG_FINAL") &&
++      !getenv("NEF_ALIGNED_MASK") && !getenv("NEF_COMPACT_MASK")) {
++    // Derive the aligned mask as compact runs (no 477 MB byte-mask file) and
++    // use the SAME side-info path the decoder uses: COMPACT_MASK + runs +
++    // known + member lanes from env.  This is byte-identical in effect to the
++    // reference byte-mask feed (same positions) and keeps the encode RAM low.
++    if (!slang_align::DeriveMask(temp_path.c_str(), "slang_encT.bin",
++                                 "slang_emask.bin", "slang_memrep.bin",
++                                 "slang_aligned_runs.bin",
++                                 "slang_aligned_known.bin")) {
++      fprintf(stderr, "SLANG internal align failed\n");
++      return false;
++    }
++    setenv("NEF_COMPACT_MASK", "1", 1);
++    setenv("NEF_REPMASK_RUNS", "slang_aligned_runs.bin", 1);
++    setenv("NEF_KNOWN_BYTES", "slang_aligned_known.bin", 1);
++    setenv("NEF_KNOWNREP", "1", 0);
++    setenv("NEF_WORDFEED", "1", 0);
++    setenv("NEF_CONFIRM", "0", 0);
++    // The coder model only consumes memproj at rep positions; memrep/memwrt/
++    // memgrp are not used once g_occ is cleared (COMPACT_MASK).  Load only
++    // memproj, exactly like the decoder, to keep the anonymous footprint small.
++    setenv("NEF_MEMPROJ", "slang_memproj.bin", 0);
++  }
++
+   console_progress::PhaseEnd();   // "preprocessing" ends here
+ 
+   FILE* temp_in = fopen(temp_path.c_str(), "rb");
+@@ -1923,6 +1956,16 @@
+   const bool progress_encoding = argc > 1 && (argv[1][1] == 'c' || argv[1][1] == 'e');
+   console_progress::Start(progress_encoding, output_path.c_str());
+ 
++  // Offline check of the internal aligner: derive mask/known for an existing
++  // final stream from the transform lanes in the current directory.
++  if (const char* ap = getenv("NEF_ALIGN_SCAN")) {
++    if (!slang_align::DeriveMask(ap, "slang_encT.bin", "slang_emask.bin",
++                                 "slang_memrep.bin", "slang_aligned_runs.bin",
++                                 "slang_aligned_known.bin"))
++      return Help();
++    return 0;
++  }
++
+   unsigned long long input_bytes = 0, output_bytes = 0;
+ 
+   if (argc == 1) {
+@@ -2076,7 +2119,8 @@
+         if (system(c.c_str()) != 0) { fprintf(stderr, "SLANG step failed: %s\n", c.c_str()); return false; }
+         return true;
+       };
+-      const bool artanch = getenv("SLANG_GLOBAL_ANCHOR") == nullptr;
++      // Global-anchor mode only: this is the transform mode that produced the
++      // reference payload.  The per-article anchor (ARTANCH) mode is gone.
+       unsigned long long tstart = 0;
+       if (const char* ts = getenv("SLANG_TEXT_START")) {
+         tstart = strtoull(ts, nullptr, 10);
+@@ -2086,7 +2130,7 @@
+       const std::string tsarg = tstart
+           ? "TEXT_START=" + std::to_string(tstart) + " " : "";
+       const std::string xf = "env WRITE_META=1 WRITE_ART=1 ARTREM=1 ANCHOR=1 "
+-          + std::string(artanch ? "ARTANCH=1 " : "") + "ALLTOK=1 " + tsarg +
++          "ALLTOK=1 " + tsarg +
+           "NEF_WRT=slang_encT.bin NEF_MASK=slang_emask.bin "
+           "NEF_MEMWRT=slang_memwrt.bin NEF_MEMREP=slang_memrep.bin "
+           "NEF_MEMPROJ=slang_memproj.bin NEF_MEMGRP=slang_memgrp.bin "
+@@ -2103,19 +2147,20 @@
+           if (wf) { fprintf(wf, "%llu", tl); fclose(wf); }
+         }
+       }
+-      const std::string maskruns = tdir + "/maskruns";
+-      const bool have_runs = false;
+-      if (have_runs) {
+-        if (!run(maskruns + " slang_emask.bin slang_mask_runs.bin > /dev/null 2>&1")) ENC_FAIL;
+-        if (!run(": > slang_empty.bin")) ENC_FAIL;
+-        if (!run("python3 " + pack + " slang_empty.bin slang_memwrt.bin slang_memrep.bin "
+-                 "slang_memproj.bin slang_memgrp.bin slang_meta.bin meta.slnm > /dev/null 2>&1")) ENC_FAIL;
+-        setenv("NEF_REPMASK_RUNS", "slang_mask_runs.bin", 1);
++      // Default: the aligned mask is derived internally (compact runs) and
++      // the member lanes are fed from files, exactly like the decoder.  No
++      // 597/123 MB bundle is built.  If an external aligned mask was supplied,
++      // keep the legacy bundle path for compatibility.
++      const bool internal_align = getenv("NEF_ALIGNED_MASK") == nullptr
++          && getenv("NEF_COMPACT_MASK") == nullptr;
++      if (internal_align) {
++        setenv("NEF_SLANG_INTERNAL_ALIGN", "1", 1);
+       } else {
+-        if (!run("python3 " + pack + " slang_emask.bin slang_memwrt.bin slang_memrep.bin "
++        if (!run(": > slang_empty_mask.bin")) ENC_FAIL;
++        if (!run("python3 " + pack + " slang_empty_mask.bin slang_memwrt.bin slang_memrep.bin "
+                  "slang_memproj.bin slang_memgrp.bin slang_meta.bin meta.slnm > /dev/null 2>&1")) ENC_FAIL;
++        setenv("NEF_META", "meta.slnm", 1);
+       }
+-      setenv("NEF_META", "meta.slnm", 1);
+       setenv("NEF_WORDFEED", "1", 0);
+       setenv("NEF_CONFIRM", "0", 0);
+       setenv("NEF_NPAGES", "243425", 0);
