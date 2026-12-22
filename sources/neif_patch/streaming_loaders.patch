@@ -1,0 +1,196 @@
+--- runner.cpp	2026-11-24 15:44:50.568836114 +0530
++++ runner_streaming.cpp	2026-11-25 11:58:13.656882690 +0530
+@@ -198,6 +198,18 @@
+ bool g_mask_runs = false;
+ size_t g_mask_i = 0;
+ }
++// Streaming side inputs for the compact (NEF_COMPACT_MASK) path: the mask runs,
++// the known bytes and the memproj pairs are read from their files in order
++// through small stdio buffers instead of being loaded whole.  The sequence of
++// values is identical to the loaded form; only the RAM differs.
++namespace {
++bool g_runs_stream = false;          // compact runs are read as a stream
++FILE* g_runs_fp = nullptr;
++unsigned long long g_runs_prev_end = 0, g_runs_cur_s = 0, g_runs_cur_e = 0;
++bool g_runs_valid = false;
++FILE* g_known_fp = nullptr;          // compact known bytes are read as a stream
++FILE* g_proj_fp = nullptr;           // compact memproj pairs are read as a stream
++}
+ static bool ReadMaskVar(const unsigned char* b, size_t n, size_t& p,
+                         unsigned long long& v) {
+   v = 0; int sh = 0;
+@@ -223,10 +235,62 @@
+   return v;
+ }
+ 
++// One varint from a stdio stream; false at end of file or on a cut varint.
++static bool FileMaskVar(FILE* f, unsigned long long& v) {
++  v = 0;
++  int s = 0;
++  for (;;) {
++    int c = getc(f);
++    if (c == EOF) return false;
++    v |= (unsigned long long)(c & 0x7f) << s;
++    if (!(c & 0x80)) return true;
++    s += 7;
++  }
++}
++// Next (gap,len) run of the stream, with the same breaks as the loaded form.
++static bool RunNextStream() {
++  unsigned long long gap = 0, len = 0;
++  if (!FileMaskVar(g_runs_fp, gap)) return false;
++  if (!FileMaskVar(g_runs_fp, len)) return false;
++  const unsigned long long start = g_runs_prev_end + gap + SideShiftFromEnv();
++  if (start > 0xffffffffULL || len > 0xffffULL) return false;
++  g_runs_cur_s = start;
++  g_runs_cur_e = start + len;
++  g_runs_prev_end = g_runs_cur_e;
++  return true;
++}
+ static void LoadRepMaskRuns() {
+   if (g_mask_runs) return;
+   const char* p = getenv("NEF_REPMASK_RUNS");
+   if (!p) return;
++  if (getenv("NEF_COMPACT_MASK")) {
++    // Streaming: pass 1 counts the runs as the loaded form does, pass 2 reads
++    // them in order.  The RAM is the stdio buffer, not 6 bytes per run.
++    FILE* c = fopen(p, "rb");
++    if (!c) return;
++    unsigned long long nruns = 0, ones = 0, prev = 0;
++    const unsigned long long side_shift = SideShiftFromEnv();
++    for (;;) {
++      unsigned long long gap = 0, len = 0;
++      if (!FileMaskVar(c, gap)) break;
++      if (!FileMaskVar(c, len)) break;
++      const unsigned long long start = prev + gap + side_shift;
++      if (start > 0xffffffffULL || len > 0xffffULL) break;
++      prev = start + len;
++      ones += len;
++      ++nruns;
++    }
++    fclose(c);
++    g_runs_fp = fopen(p, "rb");
++    if (!g_runs_fp) return;
++    setvbuf(g_runs_fp, nullptr, _IOFBF, 1 << 16);
++    g_runs_stream = true;
++    g_runs_prev_end = 0;
++    g_runs_valid = nruns > 0 && RunNextStream();
++    g_mask_runs = g_runs_valid;
++    fprintf(stderr, "SLANG mask runs: %llu runs, %llu ones\n", nruns, ones);
++    return;
++  }
+   FILE* f = fopen(p, "rb");
+   if (!f) return;
+   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+@@ -253,6 +317,11 @@
+           g_mask_start.size(), ones);
+ }
+ static inline bool RepPeek(unsigned long long pos) {
++  if (g_mask_runs && g_runs_stream) {
++    // pos only grows along the stream, so the current run only moves forward
++    while (g_runs_valid && pos >= g_runs_cur_e) g_runs_valid = RunNextStream();
++    return g_runs_valid && pos >= g_runs_cur_s;
++  }
+   if (g_mask_runs) {
+     while (g_mask_i < g_mask_start.size() &&
+            pos >= (unsigned long long)g_mask_start[g_mask_i] + g_mask_len[g_mask_i])
+@@ -344,6 +413,12 @@
+   if (!g_memproj.empty()) return;
+   const char* p = getenv("NEF_MEMPROJ");
+   if (!p) return;
++  if (getenv("NEF_COMPACT_MASK")) {
++    // Streaming: pairs are read in order from a stdio buffer when used.
++    g_proj_fp = fopen(p, "rb");
++    if (g_proj_fp) setvbuf(g_proj_fp, nullptr, _IOFBF, 1 << 16);
++    return;
++  }
+   FILE* f = fopen(p, "rb");
+   if (!f) return;
+   fseek(f, 0, SEEK_END);
+@@ -359,6 +434,26 @@
+   }
+   fclose(f);
+ }
++// Next memproj pair (member byte, rep byte), in file order.  Loaded form: the
++// pairs of the vector; streamed form: the next two bytes of the file.
++static bool NextProj(unsigned char& pm, unsigned char& pr) {
++  if (g_proj_fp) {
++    const int a = getc(g_proj_fp);
++    if (a == EOF) return false;
++    const int b = getc(g_proj_fp);
++    if (b == EOF) return false;
++    pm = (unsigned char)a;
++    pr = (unsigned char)b;
++    return true;
++  }
++  if (g_proj_i < g_memproj.size()) {
++    pm = g_memproj[g_proj_i].first;
++    pr = g_memproj[g_proj_i].second;
++    ++g_proj_i;
++    return true;
++  }
++  return false;
++}
+ // Exact rep codewords per replacement occurrence, in stream order.  One
+ // [len][bytes] record per occurrence, same framing as memwrt.  This is what
+ // lets us split a *merged* mask run (two adjacent replacements with no
+@@ -690,9 +785,15 @@
+ // coder does not code this byte at all: both sides know it from the side info
+ // and feed it as a known bit.
+ static void LoadKnownBytes() {
+-  if (!g_known_bytes.empty()) return;
++  if (!g_known_bytes.empty() || g_known_fp) return;
+   const char* p = getenv("NEF_KNOWN_BYTES");
+   if (!p) return;
++  if (getenv("NEF_COMPACT_MASK")) {
++    // Streaming: the repword bytes are read in order from a stdio buffer.
++    g_known_fp = fopen(p, "rb");
++    if (g_known_fp) setvbuf(g_known_fp, nullptr, _IOFBF, 1 << 16);
++    return;
++  }
+   FILE* f = fopen(p, "rb");
+   if (!f) return;
+   fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+@@ -705,6 +806,10 @@
+ }
+ 
+ static unsigned char KnownRepByte(unsigned long long pos) {
++  if (g_known_fp) {
++    const int c = getc(g_known_fp);
++    return c == EOF ? 0 : (unsigned char)c;   // same value as the loaded form past its end
++  }
+   if (!g_known_bytes.empty()) {
+     if (g_known_bytes_i < g_known_bytes.size())
+       return g_known_bytes[g_known_bytes_i++];
+@@ -1222,11 +1327,11 @@
+       if (!g_occ.empty()) {
+         SetRepProjection(pos);
+       } else if (nxt_rep && !rep_proj::active) {
+-        if (g_proj_i < g_memproj.size()) {
+-          rep_proj::member_byte = g_memproj[g_proj_i].first;
+-          rep_proj::rep_byte = g_memproj[g_proj_i].second;
++        unsigned char pm = 0, pr = 0;
++        if (NextProj(pm, pr)) {
++          rep_proj::member_byte = pm;
++          rep_proj::rep_byte = pr;
+           rep_proj::active = true;
+-          ++g_proj_i;
+         }
+       } else if (!nxt_rep) {
+         rep_proj::active = false;
+@@ -1356,11 +1461,11 @@
+     if (!g_occ.empty()) {
+       SetRepProjection(pos);
+     } else if (nxt_rep && !rep_proj::active) {
+-      if (g_proj_i < g_memproj.size()) {
+-        rep_proj::member_byte = g_memproj[g_proj_i].first;
+-        rep_proj::rep_byte = g_memproj[g_proj_i].second;
++      unsigned char pm = 0, pr = 0;
++      if (NextProj(pm, pr)) {
++        rep_proj::member_byte = pm;
++        rep_proj::rep_byte = pr;
+         rep_proj::active = true;
+-        ++g_proj_i;
+       }
+     } else if (!nxt_rep) {
+       rep_proj::active = false;
