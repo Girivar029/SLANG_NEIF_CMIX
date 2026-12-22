@@ -1,4 +1,4 @@
-# SLANG / comp9 / archive9
+# SLANG 
 
 This folder contains the payload, the encoder inputs, the archive template, the
 decoder source and the SLANG-specific source code behind the current working
