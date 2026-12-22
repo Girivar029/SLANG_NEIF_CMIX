@@ -1,0 +1,38 @@
+# Original encoder that created payload/slang_aligned.bin (aade…)
+
+binary: comp9_aligned (original packed NEIF 2.0 build, 4,048,685 B)
+md5 of payload it produced: aade1304ff292d71f6025247e3f04ef5 (80,023,103 B)
+
+Exact reference invocation (full1g):
+  env NEF_STOP_AFTER_COMPRESS=1 \
+      NEF_ALIGNED_MASK=<aligned byte mask over the final coder stream> \
+      NEF_KNOWN_BYTES=aligned_known_clean.bin NEF_KNOWNREP=1 \
+      SLANG_GLOBAL_ANCHOR=1 SLANG_MAXFREQ=500 SLANG_REPMODE=1 SLANG_TOPK=0 SLANG_K=5000 \
+      SLANG_TRANSFORM=<slang_transform> SLANG_DICT=<english.dic> SLANG_PACK=<pack_meta.py> \
+      ./comp9_aligned -e enwik9 slang_aligned.bin
+
+The -e SLANG step of this binary then sets, internally:
+  NEF_META=meta.slnm  (packed from slang_memwrt/memrep/memproj/memgrp/slang_meta)
+  NEF_WORDFEED=1 NEF_CONFIRM=0 NEF_NPAGES=243425 NEF_SIDE_SHIFT_FILE=.side_shift
+so the coder loads the member lanes including memproj. This is the mode that
+produced the payload.
+
+Transform mode (correct global anchor):
+  WRITE_META=1 WRITE_ART=1 ARTREM=1 ANCHOR=1 ALLTOK=1 (no ARTANCH)
+  slang_transform .main_phda9prepr english.dic 500 1 0 slang_meta.bin 5000
+
+Aligned mask:
+  derived with align2(final coder stream, slang_encT.bin, runs over encT,
+  slang_memrep.bin) -> aligned_mask (byte) + aligned_known (repword bytes).
+  The byte mask for NEF_ALIGNED_MASK is the expansion of
+  aligned_mask_runs.bin (gap,len varint). A 2-line expander:
+    python3 expand_runs.py aligned_mask_runs.bin aligned_mask.bin
+
+Files here:
+  comp9_aligned             original encoder binary
+  aligned_known_clean.bin   NEF_KNOWN_BYTES (21,800,962 B, md5 1ad6e530…)
+  aligned_mask_runs.bin     aligned mask as (gap,len) varint (md5 f8ad4468…)
+  english.dic               SLANG transform dictionary
+Note: using NEF_COMPACT_MASK + NEF_REPMASK_RUNS skips the bundle (no memproj)
+and produces a different payload instance; the reference used NEF_ALIGNED_MASK
+so the bundle (meta.slnm) path was active.
